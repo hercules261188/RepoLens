@@ -1,0 +1,778 @@
+REPOLENS - PHASE-WISE BUILD SPECIFICATION (PLAIN TEXT)
+=====================================================
+Purpose: same content as ARCHITECTURE.md, restated as an ordered checklist so RepoLens can be
+built phase by phase. Each phase lists goal, tasks, and exit criteria. Section R at the end holds
+the fixed reference data (enums, tokens, paths, platform table) that every phase depends on.
+
+Source project: Understand Anything (MIT). Keep the license and attribution for adapted code.
+Rename everything else: package names, data dir, commands, storage keys, manifests, icons, strings.
+
+
+0. GROUND RULES (APPLY IN EVERY PHASE)
+--------------------------------------
+0.1 Product: turn a repository, Markdown wiki, or Figma file into a validated knowledge graph that
+    users explore, search, query, and use for onboarding or change-impact analysis.
+0.2 Audience: developers joining a codebase, reviewers, architects, EMs, PMs, technical writers.
+0.3 Promise: deterministic static analysis gives verifiable structure; the LLM gives intent and
+    plain language; a local-first dashboard makes both understandable.
+0.4 Local-first and read-only by default. Source leaves the machine only via the configured LLM or
+    the Figma API.
+0.5 JSON is the only boundary between analysis and presentation. The dashboard must work with no
+    LLM after generation.
+0.6 Progressive disclosure everywhere: project -> layer -> container/file -> symbol/code.
+0.7 Deterministic facts outrank generated interpretation. Label evidence source and confidence, and
+    label validation repairs.
+0.8 Large repos stay usable through batching, aggregation, lazy layout, web workers, incremental
+    updates.
+0.9 Color encodes meaning, but every status or category distinction also carries text, icon, or shape.
+0.10 Never ask the LLM to rediscover parser facts. Ship pre-resolved import maps and neighbor
+     exports inside each batch.
+0.11 Stack: pnpm workspaces, TypeScript ESM strict, Node 20+ (22 LTS recommended), Vitest,
+     React 19 + Vite + Tailwind 4, Zustand, React Flow, ELK, D3 force, Fuse.js, Zod, Lucide icons.
+0.12 Hard boundaries: core has no React and no agent-host dependency; the dashboard cannot execute
+     shell commands or mutate files; the plugin directory is self-contained so a host can consume it
+     without the repo root; the dashboard imports only core browser-safe subpaths (./search,
+     ./types, ./schema), never the Node-side entry point.
+0.13 Use web-tree-sitter (WASM), never native tree-sitter bindings (native grammars fail on
+     darwin/arm64 + Node 24).
+0.14 Omit the model field from agent frontmatter so each host uses its own default. "inherit" is
+     Claude-Code-only and other hosts reject it as a literal model id.
+0.15 Never persist access tokens, LLM keys, source contents, or absolute user paths in committed
+     artifacts.
+
+
+PHASE 1 - GRAPH FOUNDATION (DETERMINISTIC CORE, NO LLM)
+-------------------------------------------------------
+Goal: a deterministic CLI that produces and validates a useful graph without any LLM call.
+
+1.1 Repository and workspace
+  - Create the monorepo skeleton exactly as in section R.1.
+  - repolens-plugin/ is the shipped workspace with its own nested pnpm-workspace.yaml.
+  - Root pnpm-workspace.yaml globs repolens-plugin, its packages/*, and homepage.
+  - Set up strict TypeScript, ESLint, Vitest, format/lint/typecheck scripts, CI skeleton.
+
+1.2 Graph contract in packages/core
+  - Define KnowledgeGraph, GraphNode, GraphEdge, Layer, TourStep (section R.2).
+  - Implement Zod schemas; publish a generated JSON Schema; validate at every read/write boundary.
+  - Start at schema version 1.0; every migration is a pure function with its own test.
+  - Implement the 27 node types and 38 edge types with UI filter categories (section R.3).
+  - Node id format: <type>:<project-relative-path>[#<qualified-symbol>]. Normalize slashes; normalize
+    case only on case-insensitive filesystems.
+  - Reject: duplicate ids, invalid enums, weights outside 0..1, absolute or traversal paths, missing
+    project metadata, edges/layers/tours referencing nonexistent nodes.
+  - Safe repairs only: normalize aliases, clamp weights, drop dangling refs, supply optional arrays.
+    Never silently invent a missing required node.
+  - Expose subpath exports ./search, ./types, ./schema so the browser bundle stays Node-free.
+
+1.3 Persistence
+  - Data directory .repolens/ with the exact file set in section R.4.
+  - Read the legacy .ua/ directory only through an explicit importer.
+  - Durable writes: write a temp sibling then atomic rename.
+  - Write order on save: knowledge-graph.json -> fingerprints.json -> meta.json. meta.json is
+    written only after fingerprints.json succeeds.
+  - Recommend Git LFS above 10 MB.
+
+1.4 Ignore and file selection
+  - Merge built-in exclusions, .gitignore, .repolensignore, and --exclude patterns.
+  - Suggest test/generated/vendor patterns and let the user approve them.
+
+1.5 Parser registry
+  - LanguageExtractor interface: supports(languageId) and analyze(source, filePath) ->
+    Promise<StructuralAnalysis> (shape in section R.5).
+  - Registry-driven; third-party analyzers register through a versioned plugin manifest.
+  - Each language config owns extensions/globs, grammar loader, extractor, ignored directories,
+    framework detectors, concept patterns. About 40 configs at full parity.
+  - Phase 1 ships TypeScript/JavaScript and Python extractors plus the deterministic Markdown,
+    JSON, YAML parsers. The rest arrive incrementally (section R.6).
+
+1.6 Graph builder and search
+  - Build nodes/edges from structural analysis; resolve the import map to real edges.
+  - Fuzzy search with Fuse.js over name, path, summary, tags, with type and layer filters.
+
+1.7 Fixtures and tests
+  - Polyglot fixture repos; golden schema fixtures; unit tests for every extractor, id
+    normalization, schema aliases and fixes, ignore rules, search, graph build.
+
+Exit criteria
+  - A deterministic CLI run generates and validates a useful graph with no LLM involved.
+  - No duplicate ids, no dangling references, every scanned file represented or reported as skipped.
+
+
+PHASE 2 - SEMANTIC PIPELINE (AGENTS, LAYERS, INCREMENTAL)
+---------------------------------------------------------
+Goal: full and partial analysis runs that are resumable, validated, and coverage-audited.
+
+2.1 Division of labour
+  - Deterministic side: files, languages, AST symbols, imports/exports, line ranges, resolvable
+    inheritance and calls, hashes, Git changes, schema validation.
+  - LLM side: summaries, tags, intent, complexity rationale, architecture layers, business concepts,
+    tours, language lessons, implicit wiki relations.
+
+2.2 Full pipeline, twelve steps in order
+  1) Preflight - resolve project root (redirect ephemeral worktrees to the main checkout), data dir,
+     plugin/core build, Git commit, output language, flags, existing graph.
+  2) Ignore setup - merge exclusion sources, propose patterns, get user approval.
+  3) Scan - enumerate supported files; record language, category, size, framework signals, exports,
+     resolved import map.
+  4) Batch - group by import relationships and directory cohesion; 20-30 files per batch; at most
+     5 concurrent analyzers.
+  5) Analyze - parsers first, then LLM enrichment; each batch records its source-file manifest.
+  6) Merge - normalize ids/aliases, dedupe, recover cross-batch edges from the import map, drop
+     dangling edges, report gaps.
+  7) Assembly review - diff the scan manifest against the merged graph; repair missing singleton and
+     non-code nodes.
+  8) Architecture - heuristic layer detection, optional LLM naming, drop invalid membership refs.
+  9) Tour - dependency-ordered steps with a deterministic layer/topology fallback.
+  10) Validate - schema validation plus safe auto-fixes; full LLM review is opt-in (cost, latency).
+  11) Save - atomic graph -> fingerprints -> metadata; retain the scan manifest; clean scratch safely.
+  12) Launch - start the viewer only after final validation succeeds.
+
+2.3 Context discipline
+  - Agents write batches, manifests, and reviews to .repolens/intermediate/ and return only paths
+    and counts. Graph content never flows back through host context.
+  - Delete intermediate files after assembly.
+
+2.4 Incremental path
+  - Compare saved commit and content-hash fingerprints.
+  - Classify NO_CHANGE / METADATA_ONLY / PARTIAL_UPDATE / FULL_UPDATE.
+  - A partial update: analyze only changed structural files, supply unchanged neighbors from the
+    prior graph, remove nodes sourced from changed or deleted files plus incident edges, merge fresh
+    batches, rebuild layers and tour only when affected.
+  - A Git post-commit hook may trigger this only when config autoUpdate is explicitly true.
+
+2.5 Agent contracts (prompts are contracts, not hidden business logic)
+  - Every agent gets explicit input/output paths, output schema, coverage requirements, size limits,
+    and failure behavior.
+  - project-scanner: discovery, language and framework detection, import map.
+  - file-analyzer: deterministic facts plus semantic enrichment for one batch.
+  - assemble-reviewer: scan-to-graph coverage, cross-batch edge recovery.
+  - architecture-analyzer: layer assignment.
+  - tour-builder: dependency-aware learning path.
+  - graph-reviewer: optional expensive semantic review.
+  - domain-analyzer / article-analyzer / design-analyzer: specialized enrichment (phase 5).
+  - knowledge-graph-guide: in-host help for querying an existing graph.
+
+2.6 Localization of generated content
+  - Six initial content locales: English, Simplified Chinese, Traditional Chinese, Japanese,
+    Korean, Russian. Generated content is localized independently of UI strings.
+
+2.7 Failure handling in the pipeline
+  - Time out and retry individual LLM batches with idempotent output filenames.
+  - Never accept a partial batch unless its manifest proves which files completed.
+  - Continue on optional parser, domain graph, diff overlay, theme, or locale failure.
+  - Stop on unreadable project root, missing canonical graph, fatal schema error, fingerprint-save
+    failure, unsafe path.
+  - Persist structured warnings at levels fatal / dropped / auto-corrected.
+
+Exit criteria
+  - Full and partial runs are resumable, validated, and coverage-audited.
+  - Re-running an unchanged repo does no semantic work; a one-file structural change does a bounded
+    partial update.
+
+
+PHASE 3 - DASHBOARD AND SECURE VIEWER
+-------------------------------------
+Goal: a 5k-node fixture meets the interaction and accessibility budgets.
+
+3.1 Read-only token-gated endpoints
+  - knowledge-graph.json, domain-graph.json, diff-overlay.json, meta.json, config.json (safe UI
+    config only), staleness.json, file-content.json?path=... (bounded source for the code viewer).
+
+3.2 Server security rules
+  - Bind 127.0.0.1, pick a free port, generate a cryptographically random per-process token, strip
+    it from the URL into sessionStorage.
+  - Require the token on every data and source endpoint. Keep it out of localStorage, logs, exported
+    view state, and graph JSON.
+  - Resolve file paths against both the project root and a graph-derived allowlist. Reject absolute
+    paths, NUL bytes, traversal, symlink escape, non-files, oversized files, binaries, unsupported
+    encodings.
+  - Send CSP, X-Content-Type-Options: nosniff, Referrer-Policy: no-referrer, frame denial, no
+    permissive CORS, Cache-Control: no-store on protected data.
+  - Render Markdown with raw HTML disabled, sanitize external URLs, never use
+    dangerouslySetInnerHTML on LLM text.
+  - The UI cannot mutate files or invoke Git/shell; analysis stays behind the CLI/host boundary.
+
+3.3 Layout
+  - Top bar: brand/workspace, view switcher, lens controls, actions/theme.
+  - Second bar: command search, active filter chips, freshness/analysis status.
+  - Body: collapsible file+layer rail | graph canvas with minimap and zoom | inspector or Learn panel.
+  - Footer: selected-path breadcrumb, evidence legend, node and edge totals.
+  - Left rail contents: project summary, layers, file tree, saved views.
+  - Canvas lens modes: Architecture, Code, Domain, Knowledge, Changes.
+  - Inspector: summary, evidence, complexity, relationships, source preview, related tour step,
+    actions.
+  - Search results grouped by file, symbol, layer, domain, command.
+  - Mobile: graph-first with bottom tabs Graph / Explore / Details; panels become accessible
+    drawers; code opens full-screen.
+
+3.4 Interaction flows to implement
+  1) Open - token validation, graph validation, overview stats and layer map, non-blocking freshness
+     check.
+  2) Explore - select layer, lazy layer layout, select/hover node, inspector, open code at line
+     range, history and back.
+  3) Search - "/" focuses, results show type/path/match reason, selection opens the right layer or
+     container and fits the node.
+  4) Tour - start, navigate to step layer, expand needed containers, highlight, next/previous by
+     arrow keys.
+  5) Impact - Changes lens: changed red, affected amber, rest dimmed; inspector shows propagation
+     path and risks.
+  6) Path finder - pick source and target, BFS or weighted shortest path, isolate and narrate.
+  7) Filter and export - apply filters, show count and removable chips, export only the visible
+     graph plus filter metadata (PNG / SVG / JSON).
+
+3.5 State model (Zustand, serializable slices where possible)
+  - graph: graph, id indexes, layer memberships, validation issues.
+  - navigation: view mode, overview/layer level, selected and focused node, history, expanded
+    containers.
+  - search: query, mode, results.
+  - filters: node types, edge categories, complexity, layers, detail level.
+  - tour: step, highlights.
+  - change: diff mode, changed and affected sets.
+  - layout: React Flow instance, worker requests, container position and size caches.
+  - preferences: persona, locale, theme, reduced motion, onboarding.
+  - Build Map/Set indexes once per graph load; never rescan node or edge arrays during render.
+
+3.6 Rendering and performance
+  - React Flow for interaction and viewport. Layout is disposable UI state and never part of the
+    schema.
+  - Architecture overview: ELK layered layout over layers as aggregated nodes.
+  - Layer detail: group by the meaningful first folder segment; fall back to Louvain communities
+    when one folder holds more than 70 percent of nodes.
+  - Two-stage ELK: containers as opaque atoms first, children only on expand; cache real sizes and
+    child positions; re-layout only when estimates differ materially.
+  - Knowledge and design graphs: Louvain plus D3 force inside a web worker.
+  - Domain graph: horizontal ordered domain -> flow -> step, business sequence over aesthetics.
+  - Aggregate parallel and inter-container edges, show counts on hover, expand only when useful.
+  - Cancel obsolete worker requests when graph or filter revision changes.
+  - Lazy-load code viewer, tours, path finder, help, onboarding.
+  - Budgets: first useful overview under 2 s at 5k nodes; 50-60 fps interaction; detail layout off
+    the main thread; no full re-layout for selection or diff styling.
+  - Benchmark synthetic 1k / 5k / 10k / 25k graphs for layout time, memory, bundle size, interaction
+    latency.
+
+3.7 Visual design - "Aurora Observatory"
+  - Feel: deep neutral space, luminous categorical color, crisp type, calm motion.
+  - Type: Manrope or Inter for UI, IBM Plex Mono for paths and code, optional Space Grotesk for
+    headings. Host fonts locally.
+  - Shape: 10 px controls, 14 px cards, full pills, 1 px quiet borders. No heavy glass behind long
+    text.
+  - Spacing: 4 px base scale - 4/8/12/16/24/32/48.
+  - Motion: 120-180 ms controls, 220-300 ms panels, restrained selection glow, honor
+    prefers-reduced-motion.
+  - Color tokens: section R.7.
+  - Every node type gets a categorical color, but related types group into recognizable families.
+  - WCAG 2.2 AA for text and controls; graph strokes at least 3:1 against canvas.
+  - Panels stay solid or subtly tinted; gradients (violet -> cyan) only for branding, progress,
+    selected paths.
+  - Node cards: colored type rail, icon, name, path, complexity dot, evidence badge; selection adds
+    a 2 px accent ring; diff state adds a pattern or icon.
+  - Edges by category: solid structural, animated/dashed behavioral only when selected, dotted
+    semantic, thicker for a highlighted path. Always ship a legend.
+  - Layer containers: low-opacity category tints with node and edge counts in the header.
+  - Sparklines and donuts only where they communicate composition.
+  - Empty, loading, and error states name the next action; skeletons for metadata, phase timeline
+    for analysis.
+  - One icon library (Lucide). No emoji as functional icons.
+
+3.8 Accessibility and localization
+  - Full keyboard operation: "?" help, Esc unwind, "/" search, arrows tour, D diff, F filters,
+    E export, P path finder, Ctrl/Cmd+K command palette. Shortcuts disabled while typing.
+  - Visible focus, logical tab order, skip link, labelled icon buttons, dialog focus trap and
+    restore, live regions for loading and result counts.
+  - Provide a non-canvas list/table view of the current graph and a text description of any
+    highlighted path.
+  - Never signal node type, complexity, validation level, or diff state by color alone.
+  - Localize UI strings independently from generated content, plus the README set. Architect for any
+    BCP-47 locale and RTL. Format dates and numbers with Intl. Keep paths and code LTR inside RTL
+    content.
+
+3.9 Upstream improvements to build here
+  - First-run Import Repository screen: path, privacy mode, language, exclusions, depth, cost
+    estimate.
+  - Persistent analysis activity drawer: phases, batches, warnings, elapsed time, retry.
+  - Command palette (Ctrl/Cmd+K) for search, navigation, filters, tours, theme, exports.
+  - Saved workspaces and recent repos stored locally, never uploaded implicitly.
+  - Evidence badges separating Static / LLM / Inferred with confidence.
+  - Shareable deterministic view state in the URL hash (node, layer, filters, viewport), never the
+    token.
+  - Schema validation on graph load with a copyable error banner.
+
+Exit criteria
+  - The 5k-node fixture meets interaction and accessibility budgets.
+  - Token gate, path security, and graph-load failure paths are covered by UI and security tests.
+
+
+PHASE 4 - LEARNING, CHANGE IMPACT, RETRIEVAL
+--------------------------------------------
+Goal: end-to-end onboarding and PR-impact journeys pass browser tests.
+
+4.1 Tours and personas
+  - Architecture tour driven by the graph tour steps.
+  - Contextual language lessons from node languageNotes.
+  - Personas: junior, non-technical, experienced. Persona lives in preferences state.
+  - Generated onboarding guide per role.
+
+4.2 Diff and impact
+  - Map changed paths to nodes; traverse incident edges with bounded depth and weighting.
+  - Generate risks and suggested tests; write a scratch diff-overlay.json (never committed).
+  - Stale-graph warning from a commit and fingerprint comparison exposed as staleness.json.
+  - Commit/branch comparison on an impact timeline, not only a binary changed/unchanged overlay.
+
+4.3 Path finder
+  - BFS and weighted shortest path between two selected nodes, with narration of the chain.
+
+4.4 Search and retrieval
+  - Fuzzy search (already in phase 1) surfaced through the unified search bar.
+  - Optional semantic search: versioned embeddings stored separately or in a compact index,
+    normalized vectors, cosine similarity, results clearly labelled. Never present fuzzy results as
+    semantic.
+  - Chat/explain/onboard retrieval: combine top hits, one-hop neighborhoods, containing files and
+    layers, and bounded source ranges under enforced context and token budgets. Redact ignored and
+    sensitive files.
+  - Answers link node ids and filePath:line, separate graph evidence from inference, and state when
+    evidence is insufficient.
+
+4.5 Export
+  - Export the visible (filtered) graph as PNG, SVG, or JSON with filter metadata attached.
+
+Exit criteria
+  - Onboarding and PR-impact journeys pass browser tests end to end on desktop and mobile.
+
+
+PHASE 5 - DISTRIBUTION, INSTALLATION, ALTERNATE GRAPHS
+------------------------------------------------------
+Goal: clean-machine install and read-only sharing work on Windows, macOS, and Linux.
+
+5.1 CLI surface
+  - repolens analyze [path] [--full] [--review] [--auto-update|--no-auto-update]
+                     [--language <tag>] [--exclude <patterns>] [--privacy local]
+  - repolens dashboard [path] [--port <n>] [--no-open]
+  - repolens ask "How does authentication work?"
+  - repolens diff [--base <ref>] [--head <ref>]
+  - repolens explain <file-or-node-id>
+  - repolens onboard [--persona <role>]
+  - repolens domain [--full]
+  - repolens knowledge <wiki-directory>
+  - repolens figma <url-or-file-key> [--language <tag>]
+  - repolens doctor [platform]
+
+5.2 Skill surface (slash form; "$" in Codex; plain language where neither exists)
+  - /repolens, /repolens-dashboard, /repolens-chat, /repolens-diff, /repolens-explain,
+    /repolens-onboard, /repolens-domain, /repolens-knowledge, /repolens-figma.
+  - First run writes knowledge-graph.json, meta.json, config.json, fingerprints.json into
+    <project>/.repolens/ and may consume substantial LLM tokens.
+  - Later runs are incremental by default; --full rebuilds; --review adds full semantic review.
+  - /repolens auto-triggers /repolens-dashboard after completion.
+
+5.3 Four distribution forms, one implementation
+  1) Native agent plugin for Claude Code, Cursor, VS Code Copilot, Copilot CLI.
+  2) Host-independent SKILL.md folders linked into each agent's personal skill directory.
+  3) Standalone repolens CLI and repolens-viewer.
+  4) pnpm source checkout for contributors and offline installs.
+  - All four call the same scripts and graph contracts. Never fork analysis per host.
+
+5.4 Manifests and naming
+  - Use "repolens" consistently for repository, marketplace entry, plugin, skills, package names,
+    commands, storage keys, and data directory.
+  - .claude-plugin/marketplace.json plugin entries support ONLY name and source. Extra keys fail
+    marketplace schema validation, so marketplace.json carries no version.
+  - .cursor-plugin/plugin.json and .copilot-plugin/plugin.json carry name, displayName, version,
+    license, description, skills path, agents path.
+  - Every skills/<name>/SKILL.md needs valid frontmatter (name, description, argument-hint) and a
+    self-contained contract.
+  - A skill resolves its real plugin root from the host runtime, the universal plugin link, or its
+    own resolved link target. Never assume the cwd is the RepoLens checkout.
+  - Keep every plugin.json and package.json version plus the viewer release in sync, enforced by a
+    test that also checks the installer platform tables.
+
+5.5 Prerequisites the installer preflights
+  - Git 2.30+, a supported host, Node 20+ (22 LTS recommended; the release viewer bundle may support
+    18+ if tested).
+  - Python 3.10+ only while merge/knowledge helpers remain Python; port them to TypeScript before 1.0.
+  - Network access only for clone, LLM calls, Figma, viewer download. Normal browsing is local.
+  - pnpm only for source development or the dashboard-build fallback.
+  - Windows uses junctions, so no Developer Mode or admin rights.
+  - Print actionable errors before changing anything.
+
+5.6 Installer paths
+  - Checkout: ~/.repolens/repo (override with REPOLENS_DIR).
+  - Universal plugin link: ~/.repolens-plugin -> ~/.repolens/repo/repolens-plugin.
+  - Skill source: ~/.repolens/repo/repolens-plugin/skills.
+  - Project data: <project>/.repolens.
+  - REPOLENS_REPO_URL overrides the remote for forks, enterprise mirrors, offline testing.
+
+5.7 Installer algorithm
+  - Validate platform and prerequisites.
+  - Clone into ~/.repolens/repo, or git pull --ff-only an existing valid checkout.
+  - Discover skill directories dynamically; never a hard-coded list that can drift.
+  - Create the host target directory.
+  - Link per-skill or whole-folder according to the platform table (section R.8).
+  - Create ~/.repolens-plugin for runtime resolution.
+  - Generate host-specific agent config where required (for example Kiro's agent JSON).
+  - Print installed skills, target paths, restart instructions, invocation prefix, and one
+    smoke-test command.
+
+5.8 Installer safety and idempotence
+  - ln -sfn on Unix; junctions and symlinks detected as reparse points on Windows.
+  - Replace only links already targeting RepoLens. Refuse to overwrite real files or directories.
+  - Quote all paths including spaces. No broad recursive deletion.
+  - --update is only git pull --ff-only; linked skills follow automatically.
+  - Uninstall removes only RepoLens-created links and generated host config, keeping the checkout
+    because another host may use it. A separate explicit purge command with target confirmation
+    removes the checkout.
+  - A failed install reports completed operations and is safe to rerun.
+
+5.9 Install, verify, update, uninstall commands
+  - Canonical linked-host install (substitute any platform-table id, then restart the host):
+      curl -fsSL https://raw.githubusercontent.com/YOUR_ORG/RepoLens/main/install.sh | bash -s codex
+  - Review-first alternative for security-conscious environments:
+      git clone https://github.com/YOUR_ORG/RepoLens.git ~/.repolens/repo
+      less ~/.repolens/repo/install.sh && bash ~/.repolens/repo/install.sh codex
+  - Windows:
+      git clone https://github.com/YOUR_ORG/RepoLens.git "$HOME\.repolens\repo"
+      & "$HOME\.repolens\repo\install.ps1" codex
+  - Verify (Unix):
+      test -f ~/.repolens/repo/repolens-plugin/skills/repolens/SKILL.md && \
+        readlink ~/.agents/skills/repolens
+  - Verify (Windows):
+      Test-Path "$HOME\.repolens\repo\repolens-plugin\skills\repolens\SKILL.md"
+      Get-Item "$HOME\.agents\skills\repolens" | Select-Object FullName,LinkType,Target
+  - Update / uninstall:
+      bash ~/.repolens/repo/install.sh --update
+      bash ~/.repolens/repo/install.sh --uninstall codex
+      & "$HOME\.repolens\repo\install.ps1" -Update
+      & "$HOME\.repolens\repo\install.ps1" -Uninstall codex
+  - Host exceptions:
+      Claude Code: /plugin marketplace add YOUR_ORG/RepoLens, then /plugin install repolens.
+      Copilot CLI: copilot plugin install YOUR_ORG/RepoLens:repolens-plugin.
+      Cursor: clone and open RepoLens so .cursor-plugin/plugin.json is discovered, or add the repo
+        URL under Cursor Settings -> Plugins.
+      VS Code: open RepoLens in 1.108+ for workspace discovery of .copilot-plugin/plugin.json, or
+        install personally with the vscode id.
+      Codex: "$" marks an explicitly selected skill.
+      Anywhere without explicit syntax: "Use the repolens skill to analyze this project."
+  - A successful smoke test reports the resolved project root and either asks for ignore/language
+    confirmation or starts phase 1 of analysis. It must not report a missing skill or plugin root.
+  - Replace YOUR_ORG everywhere before release.
+
+5.10 Standalone viewer package
+  - Teammates need no agent host, LLM key, or analysis run once the graph is committed:
+      npx https://github.com/YOUR_ORG/RepoLens/releases/latest/download/repolens-viewer.tgz \
+        /path/to/project
+  - The release asset must be named exactly repolens-viewer.tgz; README URLs depend on it.
+  - The viewer binds 127.0.0.1, prints and opens a tokenized URL, and reads .repolens/ read-only.
+  - Viewer middleware deliberately mirrors the dashboard dev server, so repack and re-upload on
+    every release when either the dashboard UI or that middleware changes.
+  - repolens-dashboard pins the tarball to the installed plugin version and falls back to a local
+    Vite build only when the asset is unavailable.
+  - Source development: corepack enable && pnpm install --frozen-lockfile, then
+    pnpm --filter @repolens/core build && pnpm test && pnpm dev:dashboard.
+
+5.11 repolens doctor
+  - Checks runtime versions, checkout integrity, discovery links, plugin root, skill frontmatter,
+    helper scripts, data-directory permissions, and viewer availability.
+  - Analyzes no source and changes nothing.
+
+5.12 Troubleshooting contract (symptom -> check -> resolution)
+  - Skill or command not found -> host restarted, expected link exists -> re-run the installer for
+    that host, inspect the link target, restart.
+  - "Cannot find RepoLens plugin root" -> ~/.repolens-plugin and resolved skill target -> recreate
+    the universal link; never copy SKILL.md without its scripts, agents, and packages.
+  - No knowledge graph found -> <project>/.repolens/knowledge-graph.json -> run the primary analysis
+    skill in that project first.
+  - Dashboard shows the token gate -> URL carries the current process token -> reopen the full URL
+    the viewer printed; tokens die with the process.
+  - Viewer download fails -> network, Node version, release asset name -> retry online or use the
+    documented pnpm/Vite fallback.
+  - Installer refuses a path -> target is a real directory, not a RepoLens link -> move or rename it
+    or pick another target; never auto-delete.
+  - Update will not fast-forward -> local commits or changes in the checkout -> preserve them, update
+    the fork manually, or use a separate REPOLENS_DIR.
+  - Windows link creation fails -> junction support and local target -> use install.ps1; report the
+    exact path and OS error and attempt no destructive cleanup.
+  - Analysis unexpectedly expensive -> first run, --full, or --review -> use the incremental default,
+    narrow to a subdirectory, add exclusions, or configure a local model.
+
+5.13 Alternate graph pipelines
+  - Domain: candidates from an existing graph or a light scan; the LLM emits domain, flow, and
+    ordered step nodes; validate and save domain-graph.json.
+  - Knowledge: parse Markdown index, wikilinks, categories, and backlinks deterministically; article
+    agents extract entities, claims, and implicit relations; Louvain clustering; save with
+    kind: "knowledge".
+  - Figma: FIGMA_TOKEN from the environment only; fetch and parse REST data; enrich in batches; save
+    with kind: "design"; never persist the token.
+  - Auto-update: post-commit hook plus stale detection at session start, gated on autoUpdate true.
+  - Subdirectory-scoped analysis and subdomain-graph merging.
+
+5.14 Website and docs
+  - homepage/ is an Astro landing and docs site, dev-only and not shipped inside the plugin.
+  - docs/ holds schemas, ADRs, and the privacy statement.
+  - README must document prerequisites, privacy and token-cost expectations, first-run output,
+    invocation prefix differences, troubleshooting, update, and uninstall - not just the happy path.
+
+Exit criteria
+  - Fresh install, repeat install, update, uninstall, and reinstall pass on current Windows, macOS,
+    and Ubuntu runners.
+  - Claude marketplace, Cursor, Copilot workspace discovery, Copilot and Codex personal skills, and
+    the standalone viewer each have a CI smoke test or a documented manual release check.
+  - After restart the primary skill resolves the plugin, agents, core build, helper scripts, and
+    dashboard under every link style.
+  - Installation never overwrites a real user skill directory; uninstall never deletes the checkout
+    or unrelated skills.
+
+
+CROSS-PHASE: OBSERVABILITY
+--------------------------
+- Report phase and batch progress without logging source contents or secrets.
+- Surface persisted warnings in a copyable dashboard banner.
+- Record local metrics: files scanned and skipped, node and edge counts, batch duration, parser and
+  LLM failures, validation fixes, layout time.
+- Telemetry is opt-in and excludes paths, code, prompts, graph text, and tokens.
+
+
+CROSS-PHASE: TESTING LEVELS
+---------------------------
+- Unit: every extractor and parser, id normalization, schema aliases and fixes, ignore rules,
+  fingerprint and change classification, search, filters, edge aggregation, layouts.
+- Contract: golden fixtures for the graph schema and agent batch I/O; one migration test per schema
+  version.
+- Integration: full and incremental analysis of polyglot fixtures; merge recovery; deleted and
+  renamed files; domain, wiki, and Figma merge with mocked APIs.
+- UI: graph load and fatal error, token gate, search and navigation, filters, tour, diff, path
+  finder, code path security, mobile drawers, keyboard and focus.
+- Security: traversal and symlink escape, malicious Markdown, token leakage, oversized and binary
+  files, hostile graph strings, CSP.
+- Installer: platform manifest and path matrix; install, update, uninstall idempotence on Windows,
+  macOS, Linux.
+- Performance: repeatable large-repo and layout benchmarks with regression budgets.
+- CI gates: format and lint, strict typecheck, unit and integration tests, production builds, schema
+  compatibility, dependency and security audit, accessibility checks, benchmark smoke tests.
+
+
+DEFINITION OF DONE (WHOLE PRODUCT)
+----------------------------------
+1. A new user installs it, analyzes a representative polyglot repo, and reaches a useful overview
+   without editing configuration.
+2. Re-running an unchanged repo does no semantic work; a one-file structural change does a bounded
+   partial update.
+3. The graph has no duplicate ids or dangling references, and every analyzed file is represented or
+   explicitly reported as skipped.
+4. Search, layer drill-down, node inspection, source viewing, tour, filters, diff, path finding, and
+   PNG/SVG/JSON export work on desktop and mobile.
+5. The viewer binds locally, protects all project data with a per-process token, and blocks path
+   escape and unsafe Markdown.
+6. Core journeys meet WCAG 2.2 AA and stay understandable without color or canvas access.
+7. The UI meets the 5k-node budget and degrades via aggregation and lazy expansion rather than
+   freezing.
+8. Installation never overwrites a real user skill directory; uninstall never deletes the checkout.
+9. Privacy behavior, LLM data flow, ignore rules, supported languages and files, graph schema,
+   troubleshooting, and licensing are documented.
+
+
+PITFALLS TO AVOID (READ BEFORE EVERY PHASE)
+-------------------------------------------
+- Do not build "the LLM reads every file": costly, slow, inconsistent, and it loses deterministic
+  relationships.
+- Do not tie the schema to React Flow node objects or coordinates; layout is disposable UI state.
+- Do not rewrite the whole graph for a small commit, and do not mark metadata fresh before
+  fingerprints succeed.
+- Do not trust LLM-produced ids and edges: normalize them, verify every reference, keep
+  scan-to-output coverage checks.
+- Do not return graph content through agent context; write to intermediate/ and pass paths.
+- Do not render every symbol in a large repo up front; aggregate layers and containers and expand
+  lazily.
+- Do not expose the local server on all interfaces or ship an unrestricted file endpoint.
+- Do not keep tokens in shareable URLs after bootstrap, or in graph JSON, logs, or persistent
+  browser storage.
+- Do not use native tree-sitter bindings, and do not let the dashboard import core's Node-side entry
+  point; import only ./search, ./types, ./schema.
+- Do not pin a model in agent frontmatter, and do not add fields to marketplace.json plugin entries.
+- Do not let a vivid palette hurt readability; saturated color is for categories, focus, progress,
+  state.
+- Do not copy upstream branding.
+
+FIRST IMPLEMENTATION SLICE (SMALLEST USEFUL VERTICAL)
+-----------------------------------------------------
+Schema + TypeScript and Python structural analysis + persisted graph + secure local viewer + one
+polished architecture overview. This proves the analysis -> JSON -> visualization boundary before
+adding costly semantic and multi-platform breadth.
+
+
+==========================
+SECTION R - REFERENCE DATA
+==========================
+
+R.1 REPOSITORY LAYOUT
+  RepoLens/
+    repolens-plugin/                 THE SHIPPED WORKSPACE, own nested pnpm-workspace.yaml
+      .claude-plugin/plugin.json
+      skills/                        repolens, -dashboard, -chat, -diff, -explain, -onboard,
+                                     -domain, -knowledge, -figma  (each a SKILL.md folder)
+      agents/*.md                    prompt contracts
+      hooks/                         post-commit auto-update prompt + hooks.json
+      src/                           skill TypeScript: chat, diff, explain, onboard,
+                                     context-builder
+      packages/core/                 parsers, schema, graph build, search, freshness, persistence,
+                                     figma
+      packages/dashboard/            React 19 + Vite + Tailwind 4
+      packages/viewer/               local read-only HTTP server + bundled dashboard
+      packages/tree-sitter-*-wasm/   vendored grammars lacking a published WASM build (Dart, Swift)
+    .claude-plugin/marketplace.json, .claude-plugin/plugin.json
+    .cursor-plugin/, .copilot-plugin/
+    homepage/                        Astro landing and docs, dev-only, not shipped
+    scripts/                         graph and benchmark generators
+    tests/                           skill, install, viewer, benchmark suites
+    docs/                            schemas, ADRs, privacy
+    install.sh, install.ps1
+    pnpm-workspace.yaml              globs repolens-plugin, its packages/*, homepage
+
+R.2 GRAPH TYPES
+  KnowledgeGraph
+    version: string
+    kind?: "codebase" | "knowledge" | "design"
+    project: { name, languages[], frameworks[], description, analyzedAt, gitCommitHash }
+    nodes: GraphNode[]; edges: GraphEdge[]; layers: Layer[]; tour: TourStep[]
+  GraphNode
+    id: string                      stable, namespaced
+    type: NodeType; name: string
+    filePath?: string               project-relative only
+    lineRange?: [number, number]
+    summary: string; tags: string[]
+    complexity: "simple" | "moderate" | "complex"
+    languageNotes?: string
+    domainMeta?, knowledgeMeta?, figmaMeta?: object
+    evidence?: { source: "static" | "llm" | "inferred"; confidence: number }
+  GraphEdge
+    source: string; target: string
+    type: EdgeType
+    direction: "forward" | "backward" | "bidirectional"
+    description?: string
+    weight: number                  0..1
+    evidence?: { source: "static" | "llm" | "inferred"; confidence: number }
+
+R.3 ENUMS
+  27 node types
+    code:      file, function, class, module, concept
+    artifact:  config, document, service, table, endpoint, pipeline, schema, resource
+    domain:    domain, flow, step
+    knowledge: article, entity, topic, claim, source
+    design:    page, screen, component, componentSet, instance, token
+  38 edge types, grouped into the categories the UI filters on
+    structural:     imports, exports, contains, inherits, implements
+    behavioral:     calls, subscribes, publishes, middleware
+    data:           reads_from, writes_to, transforms, validates
+    dependencies:   depends_on, tested_by, configures
+    semantic:       related, similar_to
+    infrastructure: deploys, serves, provisions, triggers, migrates, documents, routes,
+                    defines_schema
+    domain:         contains_flow, flow_step, cross_domain
+    knowledge:      cites, contradicts, builds_on, exemplifies, categorized_under, authored_by
+    design:         instance_of, variant_of, uses_token
+
+R.4 DATA DIRECTORY
+  .repolens/
+    knowledge-graph.json   canonical, safe to commit
+    domain-graph.json      optional, safe to commit
+    meta.json              commit, hash, version, counts, theme
+    config.json            autoUpdate, outputLanguage, preferences
+    fingerprints.json      structural incremental baseline
+    .repolensignore        analysis exclusions
+    diff-overlay.json      scratch, do not commit
+    intermediate/          manifests, batches, reviews, do not commit
+
+R.5 EXTRACTOR INTERFACES
+  interface LanguageExtractor {
+    supports(languageId: string): boolean;
+    analyze(source: string, filePath: string): Promise<StructuralAnalysis>;
+  }
+  interface StructuralAnalysis {
+    functions: FunctionInfo[];   classes: ClassInfo[];
+    imports: ImportInfo[];       exports: ExportInfo[];
+    sections?: SectionInfo[];    definitions?: DefinitionInfo[];
+    services?: ServiceInfo[];    endpoints?: EndpointInfo[];
+    steps?: StepInfo[];          resources?: ResourceInfo[];
+    references?: ReferenceResolution[];
+  }
+
+R.6 LANGUAGE AND FRAMEWORK COVERAGE AT PARITY
+  Tree-sitter (WASM): TypeScript/JavaScript, Python, Go, Rust, Java, Ruby, PHP, Swift, Kotlin,
+    Scala, C, C++, C#, Dart, Lua.
+  Deterministic parsers: Markdown, reStructuredText, plaintext, YAML, JSON, TOML, XML, env, CSV,
+    JSON Schema, OpenAPI, GraphQL, Protobuf, SQL, HTML, CSS, Dockerfile, Compose, Kubernetes,
+    Terraform, GitHub Actions, Jenkinsfile, Make, shell, PowerShell, batch.
+  Frameworks by configuration only, never hard-coded orchestration branches: React, Next.js, Vue,
+    Express, Django, FastAPI, Flask, Spring, Rails, Gin at minimum.
+  Vendor a WASM package for any grammar that publishes none (Dart, Swift), recording build steps and
+    license.
+
+R.7 COLOR TOKENS (token / dark / light / use)
+  Canvas   #07111F  #F5F7FC  graph background
+  Surface  #0D1B2A  #FFFFFF  panels and cards
+  Raised   #13263A  #EEF2F8  hover and selected surfaces
+  Text     #F3F7FF  #172033  primary text
+  Muted    #91A4BD  #607089  secondary text
+  Accent   #7C5CFF  #6547E8  primary actions and focus
+  Cyan     #22D3EE  #0284C7  files and data
+  Green    #34D399  #07875D  functions and success
+  Pink     #F472B6  #C24180  classes and design
+  Amber    #FBBF24  #B77905  modules, warnings, affected
+  Red      #FB7185  #D83A52  changed and error
+
+R.8 PLATFORM TABLE (id / host / skill target / link style / invocation)
+  Keep this in one machine-readable installer source and generate the Unix table, the PowerShell
+  table, and the README compatibility table from it.
+  claude       Claude Code           native marketplace plugin                   plugin bundle
+               invoke: /repolens
+  copilot-cli  GitHub Copilot CLI    native plugin command                       plugin bundle
+               invoke: /repolens
+  cursor       Cursor                .cursor-plugin/plugin.json from checkout    auto-discovery
+               invoke: /repolens or plain language
+  vscode       VS Code + Copilot     ~/.copilot/skills/<skill>                   per skill
+               invoke: /repolens or plain language
+  codex        Codex                 ~/.agents/skills/<skill>                    per skill
+               invoke: $repolens
+  gemini       Gemini CLI            ~/.agents/skills/<skill>                    per skill
+               invoke: /repolens
+  opencode     OpenCode              ~/.agents/skills/<skill>                    per skill
+               invoke: /repolens
+  pi           Pi Agent              ~/.agents/skills/<skill>                    per skill
+               invoke: /repolens or plain language
+  vibe         Mistral Vibe          ~/.vibe/skills/<skill>                      per skill
+               invoke: /repolens or plain language
+  trae         Trae                  ~/.trae/skills/<skill>                      per skill
+               invoke: /repolens or plain language
+  nanobot      Nanobot               ~/.nanobot/workspace/skills/<skill>         per skill
+               invoke: /repolens or plain language
+  kiro         Kiro CLI/IDE          ~/.kiro/skills/<skill>                      per skill + agent
+                                                                                 JSON
+               invoke: kiro-cli chat --agent repolens ...
+  openclaw     OpenClaw              ~/.openclaw/skills/repolens                 whole folder
+               invoke: /repolens or plain language
+  antigravity  Antigravity           ~/.gemini/antigravity/skills/repolens       whole folder
+               invoke: /repolens or plain language
+  hermes       Hermes                ~/.hermes/skills/repolens                   whole folder
+               invoke: /repolens or plain language
+  cline        Cline                 ~/.cline/skills/repolens                    whole folder
+               invoke: /repolens or plain language
+  kimi         Kimi CLI              ~/.kimi/skills/repolens                     whole folder
+               invoke: /repolens or plain language
+
+R.9 KEYBOARD SHORTCUTS
+  ?           help
+  Esc         unwind current context
+  /           focus search
+  arrows      tour previous and next
+  D           diff / Changes lens
+  F           filters
+  E           export
+  P           path finder
+  Ctrl/Cmd+K  command palette
+  All shortcuts are disabled while the user is typing in a field.
+
+R.10 PERFORMANCE BUDGETS
+  First useful overview: under 2 seconds at 5,000 nodes.
+  Interaction: 50-60 fps.
+  Detail layout: off the main thread.
+  No full re-layout for selection or diff styling.
+  Benchmark graph sizes: 1k, 5k, 10k, 25k synthetic nodes, measuring layout time, memory, bundle
+  size, interaction latency.
